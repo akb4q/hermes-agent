@@ -22,6 +22,8 @@ import threading
 import time
 from typing import Any, Dict, List
 
+import httpx
+
 from agent.memory_provider import MemoryProvider
 from tools.registry import tool_error
 
@@ -47,6 +49,7 @@ def _load_config() -> dict:
     from hermes_constants import get_hermes_home
 
     config = {
+        "host": os.environ.get("MEM0_HOST", ""),
         "api_key": os.environ.get("MEM0_API_KEY", ""),
         "user_id": os.environ.get("MEM0_USER_ID", "hermes-user"),
         "agent_id": os.environ.get("MEM0_AGENT_ID", "hermes"),
@@ -113,6 +116,46 @@ CONCLUDE_SCHEMA = {
 
 
 # ---------------------------------------------------------------------------
+# OSS Mem0 Client (self-hosted server, not cloud platform)
+# ---------------------------------------------------------------------------
+
+class _OSSMem0Client:
+    """Thin HTTP client for mem0 self-hosted OSS server."""
+
+    def __init__(self, base_url: str, api_key: str):
+        self._base = base_url.rstrip("/")
+        self._api_key = api_key
+
+    def _headers(self) -> Dict[str, str]:
+        return {"X-API-Key": self._api_key, "Content-Type": "application/json"}
+
+    def add(self, messages: List[Dict], **kwargs) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"messages": messages}
+        for k in ("user_id", "agent_id", "run_id", "infer"):
+            if k in kwargs:
+                payload[k] = kwargs[k]
+        r = httpx.post(f"{self._base}/memories", headers=self._headers(), json=payload, timeout=30)
+        r.raise_for_status()
+        return r.json()
+
+    def search(self, query: str, **kwargs) -> Dict[str, Any]:
+        filters = kwargs.get("filters", {})
+        payload: Dict[str, Any] = {"query": query, **filters}
+        if "top_k" in kwargs:
+            payload["top_k"] = kwargs["top_k"]
+        r = httpx.post(f"{self._base}/search", headers=self._headers(), json=payload, timeout=30)
+        r.raise_for_status()
+        return r.json()
+
+    def get_all(self, **kwargs) -> Dict[str, Any]:
+        filters = kwargs.get("filters", {})
+        params = {k: v for k, v in filters.items()}
+        r = httpx.get(f"{self._base}/memories", headers=self._headers(), params=params, timeout=30)
+        r.raise_for_status()
+        return r.json()
+
+
+# ---------------------------------------------------------------------------
 # MemoryProvider implementation
 # ---------------------------------------------------------------------------
 
@@ -123,6 +166,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._config = None
         self._client = None
         self._client_lock = threading.Lock()
+        self._host = ""
         self._api_key = ""
         self._user_id = "hermes-user"
         self._agent_id = "hermes"
@@ -134,6 +178,9 @@ class Mem0MemoryProvider(MemoryProvider):
         # Circuit breaker state
         self._consecutive_failures = 0
         self._breaker_open_until = 0.0
+        # Last background-recall error, surfaced via prefetch() so the agent
+        # can tell the user instead of silently losing recall.
+        self._last_recall_error = ""
 
     @property
     def name(self) -> str:
@@ -171,6 +218,9 @@ class Mem0MemoryProvider(MemoryProvider):
         with self._client_lock:
             if self._client is not None:
                 return self._client
+            if self._host:
+                self._client = _OSSMem0Client(self._host, self._api_key)
+                return self._client
             try:
                 from mem0 import MemoryClient
                 self._client = MemoryClient(api_key=self._api_key)
@@ -203,6 +253,7 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def initialize(self, session_id: str, **kwargs) -> None:
         self._config = _load_config()
+        self._host = self._config.get("host", "")
         self._api_key = self._config.get("api_key", "")
         # Prefer gateway-provided user_id for per-user memory scoping;
         # fall back to config/env default for CLI (single-user) sessions.
@@ -241,9 +292,16 @@ class Mem0MemoryProvider(MemoryProvider):
         with self._prefetch_lock:
             result = self._prefetch_result
             self._prefetch_result = ""
-        if not result:
-            return ""
-        return f"## Mem0 Memory\n{result}"
+            err = self._last_recall_error
+        if result:
+            return f"## Mem0 Memory\n{result}"
+        if err:
+            return (
+                "## Mem0 Memory\n"
+                f"⚠️ Recall unavailable (mem0 error: {err}). "
+                "Long-term memory may be incomplete this turn — tell the user if relevant."
+            )
+        return ""
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         if self._is_breaker_open():
@@ -258,14 +316,16 @@ class Mem0MemoryProvider(MemoryProvider):
                     rerank=self._rerank,
                     top_k=5,
                 ))
-                if results:
-                    lines = [r.get("memory", "") for r in results if r.get("memory")]
-                    with self._prefetch_lock:
-                        self._prefetch_result = "\n".join(f"- {l}" for l in lines)
+                lines = [r.get("memory", "") for r in results if r.get("memory")] if results else []
+                with self._prefetch_lock:
+                    self._prefetch_result = "\n".join(f"- {l}" for l in lines)
+                    self._last_recall_error = ""
                 self._record_success()
             except Exception as e:
                 self._record_failure()
-                logger.debug("Mem0 prefetch failed: %s", e)
+                with self._prefetch_lock:
+                    self._last_recall_error = str(e)
+                logger.warning("Mem0 prefetch failed: %s", e)
 
         self._prefetch_thread = threading.Thread(target=_run, daemon=True, name="mem0-prefetch")
         self._prefetch_thread.start()
